@@ -28,6 +28,7 @@ mkdir -p "$APP_BUNDLE/Contents/Resources"
 
 cp "$BUILD_DIR/$PRODUCT" "$APP_BUNDLE/Contents/MacOS/$PRODUCT"
 cp Resources/Info.plist "$APP_BUNDLE/Contents/Info.plist"
+cp Resources/AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 echo "App bundle created at: $APP_BUNDLE"
 echo ""
