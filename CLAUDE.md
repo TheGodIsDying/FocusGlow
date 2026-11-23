@@ -31,7 +31,7 @@ The build script uses `swiftc` directly (not SPM or Xcode) — the Command Line 
 
 ## Testing
 
-No automated tests yet. Manual testing:
+Run `./test.sh` for the refresh scheduling regression tests. Manual testing:
 1. Build and launch
 2. Grant Accessibility permission when prompted
 3. Switch between apps — the colored pill should appear below the active app's dock icon
