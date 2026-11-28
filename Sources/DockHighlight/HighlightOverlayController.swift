@@ -38,10 +38,9 @@ final class HighlightOverlayController {
     private struct IconStyle: Equatable {
         let active: Bool
         let dragged: Bool
-        let color: NSColor
-        let windows: DockWindowState
+        var windows: DockWindowState
         let edge: DockEdge
-        let animated: Bool
+        var animated: Bool
     }
 
     private final class IconHighlight: NSView {
@@ -65,7 +64,7 @@ final class HighlightOverlayController {
 
         required init?(coder: NSCoder) { return nil }
 
-        func update(_ next: IconStyle, app: NSRunningApplication?) {
+        func update(_ next: IconStyle, app: NSRunningApplication?, palette: DockHighlightPalette) {
             let active = next.active
             let previous = style
             style = next
@@ -78,9 +77,7 @@ final class HighlightOverlayController {
                 addSubview(glow, positioned: .below, relativeTo: indicator)
                 activeGlow = glow
             }
-            if active { activeGlow?.highlightColor = next.color }
-            indicator.update(windowState: next.windows, edge: next.edge, color: next.color,
-                             isBeingDragged: next.dragged, animated: next.animated)
+            applyColors(palette)
             let zPosition: CGFloat = next.dragged ? 2 : (active ? 1 : 0)
             if layer?.zPosition != zPosition { layer?.zPosition = zPosition }
             guard previous?.active != active || !next.animated else { return }
@@ -95,6 +92,26 @@ final class HighlightOverlayController {
                 context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 activeGlow.animator().alphaValue = active ? 1 : 0
             }
+        }
+
+        func applyColors(_ palette: DockHighlightPalette) {
+            guard let style else { return }
+            if style.active { activeGlow?.highlightColor = palette.activeGlow }
+            updateIndicator(style, palette: palette)
+        }
+
+        func updateWindowCount(_ windows: DockWindowState, palette: DockHighlightPalette, animated: Bool) {
+            guard var next = style, next.windows != windows else { return }
+            next.windows = windows
+            next.animated = animated
+            style = next
+            updateIndicator(next, palette: palette)
+        }
+
+        private func updateIndicator(_ style: IconStyle, palette: DockHighlightPalette) {
+            let marker = palette.markerColor(active: style.active, windows: style.windows)
+            indicator.update(windowState: style.windows, edge: style.edge, color: marker,
+                             isBeingDragged: style.dragged, animated: style.animated)
         }
 
         func move(to target: CGRect, edge: DockEdge, now: TimeInterval, animated: Bool) {
@@ -212,8 +229,20 @@ final class HighlightOverlayController {
     private var parkedExpiry: DispatchWorkItem?
     private var surfaces: [NSWindow: Surface] = [:]
     private let overlaySpace = DockOverlaySpace()
-    private static let backgroundMarkerColor = NSColor(srgbRed: 0.57, green: 0.83, blue: 0.98, alpha: 1)
+    var palette = DockHighlightPalette.defaults {
+        didSet {
+            guard oldValue != palette else { return }
+            for view in icons.values where !view.departing { view.applyColors(palette) }
+        }
+    }
     private var pointerDrag: (id: DockItemID, screen: CGRect, placement: DockDragPresentation)?
+
+    func updateWindowCount(_ windows: DockWindowState, for id: DockItemID) -> Bool {
+        guard let rail, rail.window.isVisible, rail.window.contentView?.layer?.isHidden != true,
+              let view = icons[id], !view.departing, view.window === rail.window else { return false }
+        view.updateWindowCount(windows, palette: palette, animated: !reduceMotion)
+        return true
+    }
 
     func followDraggedIcon(_ id: DockItemID, to icon: CGRect, on screen: CGRect, pointer: CGPoint) {
         pointerDrag = (id, screen, DockDragPresentation(frame: icon, pointer: pointer))
@@ -238,7 +267,7 @@ final class HighlightOverlayController {
         return pointerDrag?.placement.reconcile(frame, pointer: NSEvent.mouseLocation) ?? frame
     }
 
-    func show(_ items: [RunningDockIcon], activePID: pid_t?, color: NSColor) {
+    func show(_ items: [RunningDockIcon], activePID: pid_t?) {
         guard let first = items.first else { return }
         let edge = DockEdge(first.icon)
         let frame = edge.surfaceFrame(on: first.icon.screenFrame)
@@ -288,9 +317,9 @@ final class HighlightOverlayController {
             }
             let active = item.id == activeID
             if active && item.isBeingDragged { draggingForegroundIcon = true }
-            let style = IconStyle(active: active, dragged: item.isBeingDragged, color: active ? color : Self.backgroundMarkerColor,
+            let style = IconStyle(active: active, dragged: item.isBeingDragged,
                                   windows: item.windowState, edge: edge, animated: animate)
-            if handoff || view.style != style { view.update(style, app: item.app) }
+            if handoff || view.style != style { view.update(style, app: item.app, palette: palette) }
             if handoff || existing == nil || view.departing {
                 view.setPresent(true, edge: edge, animated: animate, newlyAdded: existing == nil)
             }

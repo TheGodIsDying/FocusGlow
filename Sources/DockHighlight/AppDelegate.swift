@@ -5,13 +5,17 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private struct IconState {
         let frame: CGRect
-        let windows: DockWindowState
+        var windows: DockWindowState
         let dragged: Bool
     }
 
-    let appState = AppState()
+    let appState = AppState(vistaPointerTest: Bundle.main.bundleIdentifier == "com.kageetai.FocusGlow.VistaPointerTest")
+    private var appearanceWindow: NSWindow?
     private let activeAppObserver = ActiveAppObserver()
     private let overlayController = HighlightOverlayController()
+    private let trafficLightHover = TrafficLightHover()
+    private lazy var glassPointerTheme = GlassPointerTheme(vistaAssets: VistaPointerAssets.bundled,
+                                                          isTestBuild: appState.vistaPointerTest)
     private var observers = Set<AnyCancellable>()
     private var frontmostApp: NSRunningApplication?
     private var frontmostPID: pid_t?
@@ -30,7 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var retryPressMonitorAfter: TimeInterval = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        appState.hasPermission = PermissionChecker.promptIfNeeded()
+        appState.hasPermission = appState.vistaPointerTest ? PermissionChecker.isTrusted : PermissionChecker.promptIfNeeded()
         activeAppObserver.onAppChanged = { [weak self] app in self?.handleAppChanged(app) }
         activeAppObserver.start()
 
@@ -39,7 +43,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self else { return }
-                self.overlayController.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                self.overlayController.reduceMotion = reduceMotion
+                self.trafficLightHover.setReduceMotion(reduceMotion)
+                if self.appState.glassPointerEnabled { self.updateGlassPointer() }
                 self.requestRefresh()
             }
             .store(in: &observers)
@@ -47,9 +54,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspace.publisher(for: NSWorkspace.activeSpaceDidChangeNotification)
             .merge(with: NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification))
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] event in
                 guard let self else { return }
                 let now = ProcessInfo.processInfo.systemUptime
+                self.trafficLightHover.refresh()
+                if self.appState.glassPointerEnabled,
+                   event.name == NSApplication.didChangeScreenParametersNotification {
+                    self.updateGlassPointer()
+                }
                 self.checkSurfaceUntil = now + 0.45
                 self.schedule.trackMotion(at: now, for: 0.45)
                 self.requestRefresh()
@@ -79,27 +91,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case NSWorkspace.sessionDidResignActiveNotification: self.sessionActive = false
                 default: self.sessionActive = true
                 }
+                if self.appState.glassPointerEnabled { self.updateGlassPointer() }
                 self.requestRefresh()
             }
             .store(in: &observers)
 
-        appState.$isEnabled.combineLatest(appState.$highlightColor)
+        appState.$palette
+            .removeDuplicates()
+            .sink { [weak self] palette in self?.overlayController.palette = palette }
+            .store(in: &observers)
+
+        appState.$isEnabled.combineLatest(appState.$trafficLightHoverEnabled)
             .dropFirst()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.requestRefresh() }
             .store(in: &observers)
 
-        DockAccessibility.onWindowStatesChanged = { [weak self] in self?.requestRefresh() }
+        appState.$glassPointerEnabled
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.updateGlassPointer() }
+            .store(in: &observers)
+
+        DockAccessibility.onWindowStatesChanged = { [weak self] changes in
+            guard let self, self.appState.isEnabled, self.screenAwake, self.sessionActive else { return }
+            for (pid, windows) in changes {
+                let id = DockItemID.process(pid)
+                if self.overlayController.updateWindowCount(windows, for: id) {
+                    self.displayedIcons[id]?.windows = windows
+                }
+            }
+        }
         if let app = NSWorkspace.shared.frontmostApplication { handleAppChanged(app) }
         requestRefresh()
     }
 
+    func showAppearance() {
+        if appearanceWindow == nil {
+            let content = NSHostingController(rootView: AppearanceView(appState: appState))
+            let window = NSWindow(contentViewController: content)
+            window.title = "FocusGlow Appearance"
+            window.styleMask = [.titled, .closable, .miniaturizable]
+            window.setContentSize(content.view.fittingSize)
+            window.isReleasedWhenClosed = false
+            window.center()
+            appearanceWindow = window
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        appearanceWindow?.makeKeyAndOrderFront(nil)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        trafficLightHover.setEnabled(false)
+        glassPointerTheme.restore()
         refreshTimer?.invalidate()
         if let pressMonitor { NSEvent.removeMonitor(pressMonitor) }
         stopDragMonitor()
         DockAccessibility.onWindowStatesChanged = nil
         overlayController.shutDown()
+    }
+
+    private func updateGlassPointer() {
+        guard appState.glassPointerEnabled, sessionActive, screenAwake else {
+            appState.glassPointerMessage = glassPointerTheme.restore() ? nil : "Some pointers could not be restored."
+            return
+        }
+        guard VistaPointerAssets.bundled != nil else {
+            glassPointerTheme.restore()
+            appState.glassPointerMessage = "Vista pointer artwork could not be loaded."
+            return
+        }
+        if case .all = glassPointerTheme.enable(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) {
+            appState.glassPointerMessage = nil
+        } else {
+            appState.glassPointerMessage = "The three Vista pointers could not be applied."
+        }
     }
 
     private func beginDockPress(_ event: NSEvent) {
@@ -145,6 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handleAppChanged(_ app: NSRunningApplication) {
+        trafficLightHover.refresh()
         let identifier = app.bundleIdentifier
         guard identifier != Bundle.main.bundleIdentifier, identifier != "com.apple.dock" else { return }
         let pid = app.processIdentifier
@@ -171,6 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshOverlay(force: Bool = false) {
         refreshTimer = nil
         guard appState.isEnabled, screenAwake, sessionActive else {
+            trafficLightHover.setEnabled(false)
             stopDragMonitor()
             DockAccessibility.resetPointerTracking()
             overlayController.hide()
@@ -187,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        trafficLightHover.setEnabled(appState.trafficLightHoverEnabled)
         let now = ProcessInfo.processInfo.systemUptime
         if pressMonitor == nil && now >= retryPressMonitorAfter {
             pressMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
@@ -249,7 +318,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if layoutChanged { schedule.trackMotion(at: now, for: 0.35) }
         // Window count and tint transitions run in Core Animation and need no geometry polling burst.
         if layoutChanged || styleChanged || force {
-            overlayController.show(items, activePID: frontmostPID, color: NSColor(appState.highlightColor))
+            overlayController.show(items, activePID: frontmostPID)
             if layoutChanged || styleChanged {
                 displayedIcons.removeAll(keepingCapacity: true)
                 for item in items {

@@ -63,7 +63,12 @@ final class DockRunningIndicator: NSView {
         guard style != next else { return }
         let previous = style
         style = next
-        applyGeometry(animated: animated && previous?.edge == edge)
+        let closing = if let before = previous?.windowCount, let after = next.windowCount {
+            after < before
+        } else {
+            false
+        }
+        applyGeometry(animated: animated && previous?.edge == edge, closing: closing)
     }
 
     override func layout() {
@@ -77,7 +82,7 @@ final class DockRunningIndicator: NSView {
 
     private static func segments(windowCount: Int?, iconSide: CGFloat) -> [CGRect] {
         guard iconSide > 0 else { return [] }
-        let count = max(1, windowCount ?? 1)
+        let count = min(4, max(1, windowCount ?? 1))
         let length = windowCount == 0 ? min(8, iconSide * 0.21) : min(23, iconSide * 0.68)
         let height = min(4.5, max(2.4, iconSide * 0.12))
         let gap = min(2.35, iconSide * 0.07)
@@ -89,7 +94,7 @@ final class DockRunningIndicator: NSView {
         }
     }
 
-    private func applyGeometry(animated: Bool) {
+    private func applyGeometry(animated: Bool, closing: Bool = false) {
         guard let style else { return }
         let icon = bounds.insetBy(dx: HighlightNSView.glowPadding, dy: HighlightNSView.glowPadding)
         lastGeometryBounds = bounds
@@ -101,6 +106,10 @@ final class DockRunningIndicator: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
+        if animated {
+            CATransaction.setAnimationDuration(closing ? 0.11 : 0.23)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: closing ? .easeOut : .easeInEaseOut))
+        }
 
         // Keep another tile's bright marker from filling the dragged marker's gaps.
         if style.isBeingDragged && segments.count > 1 {
@@ -189,8 +198,8 @@ final class DockRunningIndicator: NSView {
         let animation = CABasicAnimation(keyPath: key)
         animation.fromValue = start
         animation.toValue = end
-        animation.duration = 0.23
-        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        animation.duration = CATransaction.animationDuration()
+        animation.timingFunction = CATransaction.animationTimingFunction()
         capsule.add(animation, forKey: key)
     }
 }

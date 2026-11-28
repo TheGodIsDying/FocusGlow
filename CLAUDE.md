@@ -2,13 +2,13 @@
 
 ## Project overview
 
-DockHighlight is a macOS menu bar app (Swift/SwiftUI) that highlights the dock icon of the currently focused application with a colored pill indicator.
+FocusGlow is a macOS menu bar app (Swift/SwiftUI) that highlights the dock icon of the currently focused application with a colored pill indicator.
 
 ## Build & run
 
 ```bash
-./build.sh                              # Compiles and creates .build/DockHighlight.app
-open .build/DockHighlight.app           # Launch the app
+./build.sh                              # Compiles and creates .build/FocusGlow.app
+open .build/FocusGlow.app           # Launch the app
 ```
 
 The build script uses `swiftc` directly (not SPM or Xcode) — the Command Line Tools SPM has a broken PackageDescription linker on this machine.

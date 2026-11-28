@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "DockHighlight",
+    name: "FocusGlow",
     platforms: [
         .macOS(.v13)
     ],
     targets: [
         .executableTarget(
-            name: "DockHighlight",
+            name: "FocusGlow",
             path: "Sources/DockHighlight",
             swiftSettings: [
                 .swiftLanguageMode(.v5)

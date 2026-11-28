@@ -1,56 +1,37 @@
 @main
 enum DockWindowStateTests {
     static func main() {
-        allCountLevels()
-        repeatedIdentitiesAndExcludedWindows()
-        unresolvedWindowKeepsCountUnknown()
-        fourthIndependentWindowStopsReads()
-        print("Passed 4 window counting tests")
-    }
-
-    static func allCountLevels() {
-        let levels: [DockWindowState] = [.none, .single, .two, .three, .fourOrMore, .fourOrMore]
-        for (number, expected) in levels.enumerated() {
-            let state = DockWindowState.counting(Array(0..<number), sameWindow: ==) { _ in true }
-            precondition(state == expected && state.count == min(number, 4))
+        func state(_ published: Set<UInt32> = [], minimized: Set<UInt32> = [], remembered: Set<UInt32> = [],
+                   inferred: Set<UInt32> = [], excluded: Set<UInt32> = [], ordered: Set<UInt32>? = [],
+                   unnumbered: Int = 0, complete: Bool = true) -> DockWindowState {
+            DockWindowState.reconciled(published: published, minimized: minimized, remembered: remembered,
+                                       inferred: inferred, excluded: excluded, ordered: ordered,
+                                       unnumbered: unnumbered, complete: complete)
         }
+
+        // Cold start: two fullscreen windows and four ordinary windows on inactive Spaces.
+        let six: Set<UInt32> = [1, 2, 3, 4, 5, 6]
+        let inferred = six.union([70, 71])
+        for (ordered, expected): (Set<UInt32>, DockWindowState) in [
+            (six, .fiveOrMore), ([1, 2, 3, 4, 5], .fiveOrMore), ([2, 3, 4, 5], .four),
+            ([3, 4, 5], .three), ([3, 4], .two), ([3], .single), ([], .none)
+        ] {
+            // The app keeps a reference to a closed window and publishes the main
+            // window twice. Neither changes the actual number of open documents.
+            precondition(state([1, 2], remembered: six, inferred: inferred, excluded: [70, 71],
+                               ordered: ordered.union([70, 71])) == expected)
+        }
+        precondition(state([1], minimized: [2], remembered: [1, 2], inferred: [1], ordered: [1]) == .two)
+        precondition(state(inferred: [3, 4, 5], ordered: [3, 4, 5]) == .three)
+        precondition(state(remembered: [1, 2], excluded: [2], ordered: [1, 2]) == .single)
+        precondition(state([1], inferred: [1, 2], ordered: [1, 2], unnumbered: 1) == .two)
+        precondition(state(unnumbered: 2) == .two)
+
+        precondition(state([1], ordered: nil) == .single)
+        precondition(state([1], remembered: [1, 2], ordered: nil) == .unknown)
+        precondition(state([1, 2], ordered: [1, 2], complete: false) == .unknown)
+        precondition(state(inferred: six, ordered: six, complete: false) == .fiveOrMore)
         precondition(DockWindowState.unknown.count == nil)
-    }
-
-    static func repeatedIdentitiesAndExcludedWindows() {
-        // Use different references to the same underlying window, including
-        // a nonadjacent duplicate after another independent document window.
-        struct Reference {
-            let id: Int
-            let document: Bool
-        }
-        let windows = [Reference(id: 1, document: true), Reference(id: 2, document: false),
-                       Reference(id: 3, document: true), Reference(id: 1, document: true)]
-        var inspected: [Int] = []
-        let state = DockWindowState.counting(windows, sameWindow: { $0.id == $1.id }) { window in
-            inspected.append(window.id)
-            return window.document
-        }
-        precondition(state == .two && inspected == [1, 2, 3])
-        let empty = DockWindowState.counting([1], sameWindow: ==) { _ in false }
-        precondition(empty == .none)
-    }
-
-    static func unresolvedWindowKeepsCountUnknown() {
-        for knownCount in 0...3 {
-            let state = DockWindowState.counting(Array(0...knownCount), sameWindow: ==) {
-                $0 == 0 ? nil : true
-            }
-            precondition(state == .unknown)
-        }
-    }
-
-    static func fourthIndependentWindowStopsReads() {
-        var inspected: [Int] = []
-        let state = DockWindowState.counting([0, 1, 2, 1, 3, 4, 5, 6], sameWindow: ==) { window in
-            inspected.append(window)
-            return window == 0 ? nil : true
-        }
-        precondition(state == .fourOrMore && inspected == [0, 1, 2, 3, 4])
+        print("Passed cross-Space counting, close, minimization and uncertainty tests")
     }
 }

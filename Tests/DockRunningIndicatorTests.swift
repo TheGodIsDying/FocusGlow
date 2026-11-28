@@ -6,9 +6,10 @@ enum DockRunningIndicatorTests {
         windowCountsProduceCenteredAndEquallySpacedSegments()
         positionsAlignToAllThreeDockEdges()
         transitionsAnimateWithoutChangingTheIdleLayerCount()
+        closingInterruptsGrowthAndSettlesPromptly()
         draggingKeepsThreeSegmentsDistinctOverAnotherMarker()
         glowRasterSurvivesMotionAndRespondsToContentChanges()
-        print("Passed 5 Dock indicator and glow tests")
+        print("Passed 6 Dock indicator and glow tests")
     }
 
     private static func glowRasterSurvivesMotionAndRespondsToContentChanges() {
@@ -48,7 +49,7 @@ enum DockRunningIndicatorTests {
     }
 
     private static func windowCountsProduceCenteredAndEquallySpacedSegments() {
-        let counts: [DockWindowState] = [.single, .two, .three, .fourOrMore]
+        let counts: [DockWindowState] = [.single, .two, .three, .four]
         for size in [CGFloat(16), 34, 72] {
             for (index, count) in counts.enumerated() {
                 let segments = DockRunningIndicator.segments(for: count, iconSide: size)
@@ -62,6 +63,8 @@ enum DockRunningIndicatorTests {
                 let gaps = zip(segments, segments.dropFirst()).map { $1.minX - $0.maxX }
                 precondition(gaps.allSatisfy { close($0, min(2.35, size * 0.07)) && $0 > 0 })
             }
+            precondition(DockRunningIndicator.segments(for: .four, iconSide: size) ==
+                         DockRunningIndicator.segments(for: .fiveOrMore, iconSide: size))
         }
 
         let noWindows = DockRunningIndicator.segments(for: .none, iconSide: 34)
@@ -95,7 +98,7 @@ enum DockRunningIndicatorTests {
         precondition(center.animation(forKey: "bounds") is CABasicAnimation)
         precondition(center.animation(forKey: "backgroundColor") is CABasicAnimation)
 
-        indicator.update(windowState: .fourOrMore, edge: .bottom, color: .orange)
+        indicator.update(windowState: .four, edge: .bottom, color: .orange)
         let capsules = indicator.layer!.sublayers!
         let visible = capsules.filter { $0.opacity == 1 }
         precondition(capsules.count == 5 && visible.count == 4)
@@ -105,14 +108,45 @@ enum DockRunningIndicatorTests {
         })
         precondition(center.animation(forKey: "opacity") is CABasicAnimation)
 
-        indicator.update(windowState: .fourOrMore, edge: .bottom, color: .orange, animated: false)
+        indicator.update(windowState: .four, edge: .bottom, color: .orange, animated: false)
         precondition(capsules.allSatisfy { $0.animationKeys()?.isEmpty ?? true })
-        indicator.update(windowState: .fourOrMore, edge: .bottom, color: .orange)
+        indicator.update(windowState: .four, edge: .bottom, color: .orange)
         precondition(capsules.allSatisfy { $0.animationKeys()?.isEmpty ?? true })
+
+        for (state, color): (DockWindowState, NSColor) in [(.fiveOrMore, .purple), (.four, .orange)] {
+            indicator.update(windowState: state, edge: .bottom, color: color)
+            precondition(indicator.layer!.sublayers! == capsules)
+            precondition(capsules.filter { $0.opacity == 1 } == visible)
+            precondition(visible.allSatisfy { $0.backgroundColor == color.cgColor })
+            precondition(visible.allSatisfy {
+                $0.animation(forKey: "position") == nil && $0.animation(forKey: "bounds") == nil
+            })
+        }
     }
 
     private static func close(_ lhs: CGFloat, _ rhs: CGFloat) -> Bool {
         abs(lhs - rhs) < 0.0001
+    }
+
+    private static func closingInterruptsGrowthAndSettlesPromptly() {
+        let side = 34 + 2 * HighlightNSView.glowPadding
+        let indicator = DockRunningIndicator(frame: CGRect(x: 0, y: 0, width: side, height: side))
+        indicator.update(windowState: .four, edge: .bottom, color: .blue, animated: false)
+        let capsule = indicator.layer!.sublayers!.first!
+        indicator.update(windowState: .fiveOrMore, edge: .bottom, color: .purple)
+        let opening = capsule.animation(forKey: "backgroundColor") as! CABasicAnimation
+
+        // Interrupt the 4→5 tint before the first frame commits.
+        indicator.update(windowState: .four, edge: .bottom, color: .orange)
+        let closing = capsule.animation(forKey: "backgroundColor") as! CABasicAnimation
+        precondition((closing.fromValue as! CGColor) == (opening.fromValue as! CGColor))
+        precondition((closing.toValue as! CGColor) == NSColor.orange.cgColor)
+        precondition(closing.duration > 0 && closing.duration <= 0.12 && closing.duration < opening.duration)
+        indicator.update(windowState: .single, edge: .bottom, color: .orange)
+        let bounds = capsule.animation(forKey: "bounds") as! CABasicAnimation
+        precondition(close(bounds.duration, closing.duration))
+        indicator.update(windowState: .none, edge: .bottom, color: .orange, animated: false)
+        precondition(indicator.layer!.sublayers!.allSatisfy { $0.animationKeys()?.isEmpty ?? true })
     }
 
     private static func draggingKeepsThreeSegmentsDistinctOverAnotherMarker() {

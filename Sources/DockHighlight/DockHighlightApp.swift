@@ -1,12 +1,12 @@
 import SwiftUI
 
 @main
-struct DockHighlightApp: App {
+struct FocusGlowApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     var body: some Scene {
-        MenuBarExtra("DockHighlight", systemImage: "dot.circle") {
-            MenuBarView(appState: appDelegate.appState)
+        MenuBarExtra(appDelegate.appState.vistaPointerTest ? "FocusGlow Vista Test" : "FocusGlow", systemImage: "dot.circle") {
+            MenuBarView(appState: appDelegate.appState, showAppearance: appDelegate.showAppearance)
         }
     }
 }

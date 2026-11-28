@@ -133,6 +133,17 @@ enum DockAccessibility {
     private static var sampledItemFrames: [DockItemID: CGRect] = [:]
     private static var probeIndex = 0
     private static let windowQueryQueue = DispatchQueue(label: "DockHighlight.window-counts", qos: .utility)
+    private static let windowObserver = DockWindowChangeObserver { _, _, _, context in
+        if let context { windowListChanged(for: pid_t(Int(bitPattern: context))) }
+    }
+    private static let orderObserver = DockWindowOrderObserver(onChange: windowListChanged)
+    private static var pendingWindowChanges = Set<pid_t>()
+    private static var windowCheckQueued = false
+    private static let windowCounter: DockSpaceWindowCounter = {
+        let counter = DockSpaceWindowCounter()
+        counter.onWindowElements = { pid, windows in windowObserver.watch(pid: pid, windows: windows) }
+        return counter
+    }()
     private static var windowQueryInFlight = false
     private static var windowStates: [pid_t: DockWindowState] = [:]
     private static var refreshItemsAt: TimeInterval = 0
@@ -140,6 +151,8 @@ enum DockAccessibility {
     private static var lastDockLength: CGFloat?
     private static var followLayoutUntil: TimeInterval = 0
     private static var nextWindowQueryAt: TimeInterval = 0
+    private static var needsWindowOrderFallback = false
+    private static var nextWindowOrderCheckAt: TimeInterval = 0
     private static var rail: Rail?
     private static var screenFrames: [CGRect] = []
     private static var displayHandoff = DockDisplayHandoff()
@@ -152,7 +165,7 @@ enum DockAccessibility {
     private static var dragGeometry: DockDragGeometryReads?
     private static var releasedIcon: (id: DockItemID, until: TimeInterval)?
     private(set) static var isDockVisible = false
-    static var onWindowStatesChanged: (() -> Void)?
+    static var onWindowStatesChanged: (([pid_t: DockWindowState]) -> Void)?
 
     @discardableResult
     static func pointerPressed(at point: CGPoint) -> Bool {
@@ -195,6 +208,8 @@ enum DockAccessibility {
     }
 
     static func resetPointerTracking() {
+        isDockVisible = false
+        pendingWindowChanges.removeAll()
         _ = drag.end()
         dragGeometry = nil
         releasedIcon = nil
@@ -393,70 +408,75 @@ enum DockAccessibility {
         if let source = drag.item, screens.contains(source.icon.screenFrame),
            let placement = draggedPlacement {
             let info = DockIconInfo(frame: placement.frame, dockFrame: source.icon.dockFrame, screenFrame: placement.screen)
+            let windows = source.app.flatMap { windowStates[$0.processIdentifier] } ?? source.windowState
             visibleIcons.append(RunningDockIcon(id: source.id, app: source.app, icon: info,
-                                                windowState: source.windowState, isBeingDragged: true))
+                                                windowState: windows, isBeingDragged: true))
         }
         return visibleIcons
     }
 
-    // AX calls into another app can block. Keep them off the Dock geometry path,
-    // with at most one batch outstanding even when an app is unresponsive.
+    // AX and WindowServer can both report the same close. Collect one run-loop
+    // turn of changes and keep newly arriving events while a read is in flight.
+    private static func windowListChanged(for pid: pid_t) {
+        guard runningPIDs.contains(pid), isDockVisible else { return }
+        pendingWindowChanges.insert(pid)
+        queueWindowCheck()
+    }
+
+    private static func queueWindowCheck() {
+        guard !windowQueryInFlight, !windowCheckQueued, !pendingWindowChanges.isEmpty else { return }
+        windowCheckQueued = true
+        DispatchQueue.main.async {
+            windowCheckQueued = false
+            if isDockVisible { refreshWindowCountsIfDue(at: ProcessInfo.processInfo.systemUptime) }
+        }
+    }
+
     private static func refreshWindowCountsIfDue(at now: TimeInterval) {
-        guard now >= nextWindowQueryAt, !windowQueryInFlight, !runningPIDs.isEmpty else { return }
-        nextWindowQueryAt = now + 1
+        guard !windowQueryInFlight, !runningPIDs.isEmpty else { return }
         let pids = runningPIDs
+        let requested = pendingWindowChanges.intersection(pids)
+        pendingWindowChanges.removeAll(keepingCapacity: true)
+        // Give a signalled app first turn, while bounding how long a stream of
+        // events can postpone the full reconciliation.
+        let fullQuery = now >= nextWindowQueryAt && (requested.isEmpty || now - nextWindowQueryAt > 0.25)
+        guard fullQuery || !requested.isEmpty || (needsWindowOrderFallback && now >= nextWindowOrderCheckAt) else { return }
+        if fullQuery {
+            nextWindowQueryAt = now + 1
+        }
+        if fullQuery || requested.isEmpty { nextWindowOrderCheckAt = now + 0.25 }
         windowQueryInFlight = true
-        windowQueryQueue.async {
-            let results = pids.reduce(into: [pid_t: DockWindowState]()) { states, pid in
-                states[pid] = standardWindowState(pid: pid)
+        let orderSignals = orderObserver
+        windowQueryQueue.async(qos: requested.isEmpty ? .utility : .userInitiated) {
+            var targets = requested
+            if !fullQuery && targets.isEmpty {
+                targets = windowCounter.ownersOfMissingWindows()
+                if targets.isEmpty {
+                    DispatchQueue.main.async {
+                        windowQueryInFlight = false
+                        queueWindowCheck()
+                    }
+                    return
+                }
             }
+            windowObserver.keepProcesses(pids)
+            let results = windowCounter.states(for: pids, refreshing: fullQuery ? nil : targets)
+            orderSignals?.watch(windowCounter.windowOwners)
+            let needsFallback = orderSignals == nil && !windowCounter.unobservedDocumentIDs.isEmpty
             DispatchQueue.main.async {
-                var changed = false
+                needsWindowOrderFallback = needsFallback
+                var changed: [pid_t: DockWindowState] = [:]
                 for (pid, state) in results where runningPIDs.contains(pid) && state != .unknown && state != windowStates[pid] {
+                    // A signal received during a background sweep gets its own
+                    // fresh inventory. Avoid briefly drawing the older snapshot.
+                    if fullQuery && pendingWindowChanges.contains(pid) { continue }
                     windowStates[pid] = state
-                    changed = true
+                    changed[pid] = state
                 }
                 windowQueryInFlight = false
-                if changed { onWindowStatesChanged?() }
+                if !changed.isEmpty { onWindowStatesChanged?(changed) }
+                queueWindowCheck()
             }
-        }
-    }
-
-    private static func standardWindowState(pid: pid_t) -> DockWindowState {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.1)
-        guard let windows: [AXUIElement] = attribute(of: app, key: kAXWindowsAttribute) else { return .unknown }
-
-        // Count independent top-level windows. Minimized AppKit document windows
-        // can switch from AXStandardWindow to AXDialog while in the Dock.
-        return DockWindowState.counting(windows, sameWindow: { CFEqual($0, $1) }) { window in
-            AXUIElementSetMessagingTimeout(window, 0.1)
-            return isDocumentWindow(window)
-        }
-    }
-
-    private static func isDocumentWindow(_ window: AXUIElement) -> Bool? {
-        guard let kind: String = attribute(of: window, key: kAXSubroleAttribute) else {
-            // Finder includes its desktop scroll area in AXWindows even when
-            // every Finder window is closed. It has a role but no subrole.
-            if let role: String = attribute(of: window, key: kAXRoleAttribute), role != kAXWindowRole {
-                return false
-            }
-            return nil
-        }
-        if kind == kAXStandardWindowSubrole { return true }
-        guard kind == kAXDialogSubrole else { return false }
-        guard let minimized = windowFlag(window, kAXMinimizedAttribute) else { return nil }
-        guard minimized else { return false }
-        return windowFlag(window, kAXModalAttribute).map { !$0 }
-    }
-
-    private static func windowFlag(_ window: AXUIElement, _ key: String) -> Bool? {
-        var value: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(window, key as CFString, &value) {
-        case .success: return value as? Bool
-        case .attributeUnsupported, .noValue: return false
-        default: return nil
         }
     }
 
