@@ -54,3 +54,14 @@ The 1× Vista artwork comes from `Resources/VistaCursors.zip`, which includes th
 ## License
 
 MIT. See the bundled cursor archive for its artwork license.
+
+### Publishing menu updates
+
+Increment both version fields in `Resources/Info.plist` for each release. Build with
+`FOCUSGLOW_SIGN_IDENTITY="Developer ID Application: …" bash build.sh` using the
+same Developer ID across releases so macOS can recognize the app for Accessibility.
+Notarize and staple the distribution build before packaging it. Then run
+`bash Scripts/package-update.sh` on the Mac holding the matching Sparkle signing
+key in the Keychain account `FocusGlow-updates`. Upload both the generated ZIP and
+`appcast.xml` from the version directory under `.build/releases` to the latest
+GitHub release tagged `v<version>`. The menu checks GitHub Releases on demand.

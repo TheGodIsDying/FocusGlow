@@ -2,6 +2,7 @@ import SwiftUI
 import ServiceManagement
 
 struct MenuBarView: View {
+    @ObservedObject var updater: UpdateChecker
     @ObservedObject var appState: AppState
     @StateObject private var loginItem = LoginItem()
     let showAppearance: () -> Void
@@ -40,6 +41,10 @@ struct MenuBarView: View {
 
         Divider()
 
+        if !appState.vistaPointerTest {
+            Button(updater.checking ? "正在检查更新…" : "检查更新…", action: updater.check)
+                .disabled(updater.checking)
+        }
         Button("Restart", action: restart)
         Button("Quit") {
             NSApplication.shared.terminate(nil)

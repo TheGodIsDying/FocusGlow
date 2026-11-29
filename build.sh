@@ -16,6 +16,9 @@ fi
 APP_BUNDLE="$BUILD_DIR/$PRODUCT.app"
 SDK=$(xcrun --show-sdk-path)
 
+SPARKLE_DIR="$BUILD_DIR/tools/Sparkle-2.10.1"
+bash Scripts/prepare-sparkle.sh "$SPARKLE_DIR"
+
 SOURCES=(Sources/DockHighlight/*.swift)
 
 echo "Building $PRODUCT..."
@@ -27,6 +30,7 @@ swiftc \
     -o "$BUILD_DIR/$PRODUCT" \
     -sdk "$SDK" \
     -target arm64-apple-macosx13.0 \
+    -F "$SPARKLE_DIR" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
     -framework AppKit \
     -framework ApplicationServices \
     -swift-version 5 \
@@ -47,7 +51,19 @@ if [[ $# -eq 2 ]]; then
         -c 'Set :CFBundleDisplayName FocusGlow Vista Test' \
         "$APP_BUNDLE/Contents/Info.plist"
 fi
-codesign --force --sign - "$APP_BUNDLE"
+framework="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
+mkdir -p "$APP_BUNDLE/Contents/Frameworks"
+ditto "$SPARKLE_DIR/Sparkle.framework" "$framework"
+if [[ -n "${FOCUSGLOW_SIGN_IDENTITY:-}" ]]; then
+    version="$framework/Versions/Current"
+    for component in "$version"/XPCServices/*.xpc "$version/Updater.app" "$version/Autoupdate" "$framework"; do
+        codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$FOCUSGLOW_SIGN_IDENTITY" "$component"
+    done
+    codesign --force --options runtime --timestamp --sign "$FOCUSGLOW_SIGN_IDENTITY" "$APP_BUNDLE"
+else
+    codesign --force --sign - "$APP_BUNDLE"
+fi
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "App bundle created at: $APP_BUNDLE"
 echo ""
