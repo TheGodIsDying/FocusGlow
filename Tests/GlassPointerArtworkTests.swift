@@ -35,7 +35,7 @@ enum GlassPointerArtworkTests {
         print("Passed 30-to-24-frame wait restoration sampling across backing scales")
         if let path = CommandLine.arguments.dropFirst().first {
             checkVistaArtwork(URL(fileURLWithPath: path))
-            print("Passed Vista arrow diagonals, horizontal shelf, trailing highlight and timing tests")
+            print("Passed Vista fit, high-DPI colour fidelity, timing and cursor ownership tests")
         }
     }
 
@@ -52,6 +52,14 @@ enum GlassPointerArtworkTests {
         let assets = VistaPointerAssets(url: url)!
         let arrow = assets.render(.arrow, reduceMotion: false)!
         precondition(arrow.hotspot == .zero && arrow.strips.count == 3)
+        let alternate = assets.render(.wait, reduceMotion: true)!
+        let olderArrow = PointerImages(size: arrow.size, hotspot: arrow.hotspot, frameDuration: 0, frameCount: 1,
+                                       strips: [arrow.strips[0]] + alternate.strips.dropFirst())
+        precondition(arrow.sameArtwork(as: olderArrow, compareHighDPI: false))
+        precondition(!arrow.sameArtwork(as: olderArrow))
+        let differentBase = PointerImages(size: arrow.size, hotspot: arrow.hotspot, frameDuration: 0, frameCount: 1,
+                                          strips: [alternate.strips[0]] + arrow.strips.dropFirst())
+        precondition(!arrow.sameArtwork(as: differentBase, compareHighDPI: false))
         for (scale, image) in zip([2, 5], arrow.strips.dropFirst()) {
             let side = 32 * scale
             let pixels = rgba(image)
@@ -62,21 +70,61 @@ enum GlassPointerArtworkTests {
             precondition(bottom(2 * scale, until: side) - bottom(3 * scale, until: side) == scale)
             precondition(bottom(9 * scale, until: 14 * scale) == bottom(10 * scale, until: 14 * scale))
         }
-        // The first frame has its head near 150°. The long tail crosses the bevel at 65°.
-        for (kind, center, radius) in [(GlassPointerKind.working, CGPoint(x: 14.85, y: 8.25), 8.48),
-                                       (.wait, CGPoint(x: 16.1, y: 15.55), 10.78)] {
+        for (kind, limit) in [(GlassPointerKind.arrow, 21.0), (.working, 24.0), (.wait, 18.0)] {
+            let art = assets.render(kind, reduceMotion: false)!
+            for frame in Set([0, Int(art.frameCount) - 1]) {
+                for (scale, high) in zip([2, 5], art.strips.dropFirst()) {
+                    checkDownsampledFrame(frame, base: art.strips[0], high: high, scale: scale, limit: limit)
+                }
+            }
+        }
+        // The first frame has its head near 150°. The long tail crosses the crest of the tube at 65°.
+        // Centres and crest radii are the ring geometry fitted to the supplied bitmaps.
+        for (kind, center, crest) in [(GlassPointerKind.working, CGPoint(x: 15.02, y: 8.02), 6.315),
+                                      (.wait, CGPoint(x: 16.0, y: 16.0), 7.81)] {
             let art = assets.render(kind, reduceMotion: false)!
             precondition(art.frameCount == 24 && abs(art.frameDuration - 0.025) < 0.000001 && art.strips.count == 3)
             for (scale, strip) in zip([2, 5], art.strips.dropFirst()) {
                 let side = 32 * scale
                 let first = strip.cropping(to: CGRect(x: 0, y: 0, width: side, height: side))!
                 let angle = 65.0 * Double.pi / 180
-                let x = Int((center.x + radius * 0.805 * cos(angle)) * Double(scale))
-                let y = Int((center.y + radius * 0.805 * sin(angle)) * Double(scale))
+                let x = Int((center.x + crest * cos(angle)) * Double(scale))
+                let y = Int((center.y + crest * sin(angle)) * Double(scale))
                 let pixels = rgba(first)
                 precondition(pixels[4 * (y * side + x) + 1] >= 200 && pixels[4 * (y * side + x) + 2] >= 175)
             }
         }
+    }
+
+    // Compare the shipped pixels in premultiplied sRGB. Transparent padding
+    // must not dilute a mismatch in the visible arrow or the spinning light.
+    private static func checkDownsampledFrame(_ frame: Int, base: CGImage, high: CGImage, scale: Int, limit: Double) {
+        let side = base.width
+        func pixels(_ strip: CGImage) -> Data {
+            rgba(strip.cropping(to: CGRect(x: 0, y: frame * strip.width, width: strip.width, height: strip.width))!)
+        }
+        let original = pixels(base), enlarged = pixels(high)
+        var error = 0.0, components = 0
+        for y in 0..<side {
+            for x in 0..<side {
+                let offset = 4 * (y * side + x)
+                var sums = [Int](repeating: 0, count: 4)
+                for row in (y * scale)..<((y + 1) * scale) {
+                    for col in (x * scale)..<((x + 1) * scale) {
+                        let index = 4 * (row * high.width + col)
+                        for ch in 0..<4 { sums[ch] += Int(enlarged[index + ch]) }
+                    }
+                }
+                let area = scale * scale
+                guard original[offset + 3] >= 16 || sums[3] >= 16 * area else { continue }
+                for ch in 0..<4 {
+                    let delta = Double(sums[ch]) / Double(area) - Double(original[offset + ch])
+                    error += delta * delta
+                }
+                components += 4
+            }
+        }
+        precondition(components > 0 && sqrt(error / Double(components)) < limit)
     }
 
     private static func checkWaitRestoreSampling() {

@@ -3,6 +3,7 @@ import AppKit
 @main enum TrafficLightGlowTests {
     static func main() {
         checkSlowButtonEntry()
+        checkWindowHint()
         for x in [-1320.5, 180.0, 2360.0] {
             let frame = CGRect(x: x, y: -50, width: 14, height: 14)
             let box = TrafficLightGlow.screenFrame(for: frame, primaryTop: 900)
@@ -34,6 +35,19 @@ import AppKit
         CATransaction.commit()
         print("Passed traffic light hit testing, placement, stationary crossfade and Reduce Motion tests")
         if CommandLine.arguments.contains("--live-surface") { checkSurfaceLifecycle() }
+    }
+
+    private static func checkWindowHint() {
+        let bounds = CGRect(x: -1180, y: -600, width: 900, height: 520)
+        let hint = TrafficLightWindowHint(id: 47, pid: 123, level: 0, bounds: bounds, expiresAt: 20)
+        precondition(hint.mayHaveTitlebar)
+        precondition(!TrafficLightWindowHint(id: 47, pid: 123, level: -1, bounds: bounds, expiresAt: 20).mayHaveTitlebar)
+        precondition(hint.isCurrent(for: 47, at: 19.9))
+        precondition(!hint.isCurrent(for: 47, at: 20) && !hint.isCurrent(for: 48, at: 19.9))
+        precondition(hint.excludes(CGPoint(x: -770, y: -350)))
+        precondition(!hint.excludes(CGPoint(x: -1166, y: -575)))
+        precondition(!hint.excludes(CGPoint(x: 250, y: 350)))
+        precondition(TrafficLightWindowHint.read(for: 0) == nil)
     }
 
     private static func checkSlowButtonEntry() {
