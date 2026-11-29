@@ -4,6 +4,7 @@ import AppKit
     static func main() {
         checkSlowButtonEntry()
         checkWindowHint()
+        checkHoverApplicationScope()
         for x in [-1320.5, 180.0, 2360.0] {
             let frame = CGRect(x: x, y: -50, width: 14, height: 14)
             let box = TrafficLightGlow.screenFrame(for: frame, primaryTop: 900)
@@ -48,6 +49,19 @@ import AppKit
         precondition(!hint.excludes(CGPoint(x: -1166, y: -575)))
         precondition(!hint.excludes(CGPoint(x: 250, y: 350)))
         precondition(TrafficLightWindowHint.read(for: 0) == nil)
+    }
+
+    private static func checkHoverApplicationScope() {
+        func application(for pid: pid_t) -> AXUIElement? {
+            TrafficLightWindowHint(id: 47, pid: pid, level: 0, bounds: .zero, expiresAt: 20).externalApplication
+        }
+        precondition(application(for: getpid()) == nil)
+        precondition(application(for: 0) == nil)
+        precondition(application(for: -1) == nil)
+        let parent = getppid()
+        guard let app = application(for: parent) else { preconditionFailure("Expected an external application") }
+        var pid: pid_t = 0
+        precondition(AXUIElementGetPid(app, &pid) == .success && pid == parent)
     }
 
     private static func checkSlowButtonEntry() {
