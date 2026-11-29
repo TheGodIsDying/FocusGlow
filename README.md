@@ -37,7 +37,7 @@ The script compiles the Swift sources, prepares the cursor assets, and signs the
 
 Choose **Open at Login** to start FocusGlow when you sign in. **Restart** closes the overlays, restores the cursors, then reopens the same app bundle. **Quit** exits and restores the cursors.
 
-Run `./test.sh` for regression tests covering Dock tracking, icon dragging, window counts, marker rendering, colors, overlay panels, traffic-light hover, and pointer artwork. With a single copy running, `Scripts/focusglow-ab.sh 20` measures CPU time and context switches during three phases of about 20 seconds each. It pauses FocusGlow for the middle phase and resumes it afterward.
+Run `./test.sh` for regression tests covering Dock tracking, icon dragging, window counts, marker rendering, colors, overlay panels, traffic-light hover, and pointer artwork. With a single copy running, `zsh Scripts/focusglow-ab.sh 20` measures CPU time and context switches during three phases of about 20 seconds each. It pauses FocusGlow for the middle phase and resumes it afterward.
 
 After two seconds of stable layout, FocusGlow checks Dock geometry about every 0.65 seconds and reconciles all icon positions about every five seconds. App switches, Dock interactions and display changes wake it immediately. Magnification and drag animations retain 60 Hz tracking. Window notifications refresh the affected app. A check of WindowServer’s window numbers catches silent closures, and a ten-second sweep reconciles all running apps.
 
