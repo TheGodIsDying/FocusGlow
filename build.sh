@@ -30,7 +30,7 @@ swiftc \
     -framework AppKit \
     -framework ApplicationServices \
     -swift-version 5 \
-    -O
+    -O -whole-module-optimization
 
 echo "Creating app bundle..."
 rm -rf "$APP_BUNDLE"

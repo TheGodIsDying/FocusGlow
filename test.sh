@@ -44,5 +44,5 @@ mkdir -p "$vista_test_dir"
 /usr/bin/python3 -B Scripts/prepare-vista-pointers.py Resources/VistaCursors.zip "$vista_test_dir/VistaPointer.plist" "$vista_test_dir/svg"
 xcrun swiftc -swift-version 5 -module-cache-path .build/module-cache \
     Sources/DockHighlight/GlassPointerArtwork.swift Sources/DockHighlight/VistaPointerAssets.swift \
-    Tests/GlassPointerArtworkTests.swift -o .build/test-glass-pointer
+    Sources/DockHighlight/GlassPointerTheme.swift Tests/GlassPointerArtworkTests.swift -o .build/test-glass-pointer
 .build/test-glass-pointer "$vista_test_dir/VistaPointer.plist"

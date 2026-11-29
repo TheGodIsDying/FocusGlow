@@ -37,7 +37,9 @@ The script compiles the Swift sources, prepares the cursor assets, and signs the
 
 Choose **Open at Login** to start FocusGlow when you sign in. **Restart** closes the overlays, restores the cursors, then reopens the same app bundle. **Quit** exits and restores the cursors.
 
-Run `./test.sh` for regression tests covering Dock tracking, icon dragging, window counts, marker rendering, colors, overlay panels, traffic-light hover, and pointer artwork.
+Run `./test.sh` for regression tests covering Dock tracking, icon dragging, window counts, marker rendering, colors, overlay panels, traffic-light hover, and pointer artwork. With a single copy running, `Scripts/focusglow-ab.sh 20` measures CPU time and context switches during three phases of about 20 seconds each. It pauses FocusGlow for the middle phase and resumes it afterward.
+
+After two seconds of stable layout, FocusGlow checks Dock geometry about every 0.65 seconds and reconciles all icon positions about every five seconds. App switches, Dock interactions and display changes wake it immediately. Magnification and drag animations retain 60 Hz tracking. Window notifications refresh the affected app. A check of WindowServer’s window numbers catches silent closures, and a ten-second sweep reconciles all running apps.
 
 ## macOS compatibility
 
@@ -47,7 +49,7 @@ Dock tracking uses Accessibility. Interactive Space transitions, cross-Space win
 
 FocusGlow originally took inspiration from DockHighlight by Kageetai. It retains the bundle identifier `com.kageetai.DockHighlight` for continuity with existing installations, preferences, and login items. [Original DockHighlight project](https://github.com/Kageetai/mac-dock-highlight)
 
-The 1× Vista cursor artwork comes from `Resources/VistaCursors.zip`, which includes the publisher’s attribution and license. The build renders 2× and 5× artwork from SVG. The arrow geometry follows Microsoft’s Normal Select illustration. [Microsoft mouse and pointer design guide](https://learn.microsoft.com/en-us/windows/win32/uxguide/inter-mouse#pointer-shapes)
+The 1× Vista artwork comes from `Resources/VistaCursors.zip`, which includes the publisher’s attribution and license. The 2× and 5× arrows use an outline and gradient fitted to the original arrow. The high-resolution glass rings combine the colours of the original frames with per-pixel shading and a highlight that advances 15° per frame. To reproduce the arrow fit, run `python3 -B Scripts/focusglow-arrow-fit.py` with NumPy installed. The normal build uses Python’s standard library. [Microsoft mouse and pointer design guide](https://learn.microsoft.com/en-us/windows/win32/uxguide/inter-mouse#pointer-shapes)
 
 ## License
 
