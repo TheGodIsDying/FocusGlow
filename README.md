@@ -57,10 +57,16 @@ MIT. See the bundled cursor archive for its artwork license.
 
 ### Publishing menu updates
 
-Increment both version fields in `Resources/Info.plist` for each release. Build with
-`FOCUSGLOW_SIGN_IDENTITY="Developer ID Application: …" bash build.sh` using the
-same Developer ID across releases so macOS can recognize the app for Accessibility.
-Notarize and staple the distribution build before packaging it. Then run
+Increment both version fields in `Resources/Info.plist` for each release.
+Since 1.1.4, the publisher builds with the same self-signed code signing
+identity. On the signing Mac, set `git config --local focusglow.localSigningIdentity <certificate-SHA1>`
+once and run `bash build.sh`. The corresponding private key must be available
+in Keychain. This build is not Apple-notarized. Switching from the ad hoc
+1.1.3 release may require granting Accessibility access again.
+
+For a Developer ID build, set `FOCUSGLOW_SIGN_IDENTITY` to the Developer ID
+Application identity when running `bash build.sh`, then notarize and staple it.
+Then run
 `bash Scripts/package-update.sh` on the Mac holding the matching Sparkle signing
 key in the Keychain account `FocusGlow-updates`. Upload both the generated ZIP and
 `appcast.xml` from the version directory under `.build/releases` to the latest

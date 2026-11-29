@@ -60,6 +60,9 @@ if [[ -n "${FOCUSGLOW_SIGN_IDENTITY:-}" ]]; then
         codesign --force --options runtime --timestamp --preserve-metadata=entitlements --sign "$FOCUSGLOW_SIGN_IDENTITY" "$component"
     done
     codesign --force --options runtime --timestamp --sign "$FOCUSGLOW_SIGN_IDENTITY" "$APP_BUNDLE"
+elif local_identity=$(git config --local --get focusglow.localSigningIdentity) && [[ -n "$local_identity" ]]; then
+    # The local certificate has no Apple Team ID. Keep Sparkle's vendor signature.
+    codesign --force --timestamp=none --sign "$local_identity" "$APP_BUNDLE"
 else
     codesign --force --sign - "$APP_BUNDLE"
 fi
