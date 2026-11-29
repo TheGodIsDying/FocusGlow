@@ -16,10 +16,9 @@ private struct TitlebarLayout {
         TrafficLight.allCases.first { frames[$0]?.contains(point) == true }
     }
 
-    static func discover(in hint: TrafficLightWindowHint, at point: CGPoint) -> (Self?, TrafficLight?) {
+    static func discover(in hint: TrafficLightWindowHint, app: AXUIElement, at point: CGPoint) -> (Self?, TrafficLight?) {
         // Read the window's published controls without hit-testing its web or
         // document content. Nonstandard controls still get the normal hit check.
-        let app = AXUIElementCreateApplication(hint.pid)
         AXUIElementSetMessagingTimeout(app, 0.08)
         var value: CFTypeRef?
         if AccessibilityWindowID.isAvailable,
@@ -28,23 +27,19 @@ private struct TitlebarLayout {
            let window = windows.first(where: { AccessibilityWindowID.of($0) == hint.id }),
            let layout = read(window, eventID: hint.id) {
             guard layout.candidate(at: point) != nil else { return (layout, nil) }
-            return resolve(at: point, eventID: hint.id, cached: layout)
+            return resolve(at: point, app: app, eventID: hint.id, cached: layout)
         }
-        return resolve(at: point, eventID: hint.id, cached: nil)
+        return resolve(at: point, app: app, eventID: hint.id, cached: nil)
     }
 
-    static func resolve(at point: CGPoint, eventID: CGWindowID, cached: Self?) -> (Self?, TrafficLight?) {
-        // The overlay is click-through. Query the underlying app directly when
-        // the mouse event explicitly identifies the same target window.
-        let root = cached.flatMap { eventID != 0 && $0.id == eventID ? AXUIElementCreateApplication($0.pid) : nil }
-            ?? AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(root, 0.08)
+    static func resolve(at point: CGPoint, app: AXUIElement, eventID: CGWindowID, cached: Self?) -> (Self?, TrafficLight?) {
+        AXUIElementSetMessagingTimeout(app, 0.08)
         var hit: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(root, Float(point.x), Float(point.y), &hit) == .success,
+        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success,
               let hit else { return (cached, nil) }
         AXUIElementSetMessagingTimeout(hit, 0.08)
         let layout: Self
-        if let cached, eventID == cached.id && eventID != 0 {
+        if let cached, eventID == cached.id {
             layout = cached
         } else {
             var value: CFTypeRef?
@@ -139,11 +134,17 @@ struct TrafficLightWindowHint {
 
     var mayHaveTitlebar: Bool { level >= 0 && level < Int(CGWindowLevelForKey(.dockWindow)) }
 
+    // A system-wide hit test can synchronously enter our own AppKit views on the hover worker.
+    var externalApplication: AXUIElement? {
+        guard pid > 0, pid != ProcessInfo.processInfo.processIdentifier else { return nil }
+        return AXUIElementCreateApplication(pid)
+    }
+
     static func read(for id: CGWindowID) -> Self? {
         guard id != 0, let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
               let row = info.first, (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id,
               let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
-              pid != ProcessInfo.processInfo.processIdentifier, let level = row[kCGWindowLayer as String] as? Int,
+              let level = row[kCGWindowLayer as String] as? Int,
               let rect = row[kCGWindowBounds as String] as? NSDictionary,
               let bounds = CGRect(dictionaryRepresentation: rect), !bounds.isEmpty else { return nil }
         return Self(id: id, pid: pid, level: level, bounds: bounds, expiresAt: ProcessInfo.processInfo.systemUptime + 1)
@@ -345,7 +346,8 @@ final class TrafficLightHover {
         guard enabled, trackingTimer == nil else { return }
         if pressed { guard NSEvent.pressedMouseButtons == 0 else { return }; pressed = false }
         let id = CGWindowID(truncatingIfNeeded: cg.getIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent))
-        updatePoint(cg.location, window: id)
+        let window = id == 0 ? windowAt(NSEvent.mouseLocation) : id
+        updatePoint(cg.location, window: window)
     }
 
     private func updatePoint(_ location: CGPoint, window next: CGWindowID) {
@@ -409,12 +411,19 @@ final class TrafficLightHover {
         }
         reading = true
         worker.async { [weak self] in
-            let bounds = cached == nil ? (hint ?? TrafficLightWindowHint.read(for: id)) : nil
-            let skipAX = !discoverLayout && bounds?.excludes(location) == true
+            let bounds = hint ?? TrafficLightWindowHint.read(for: id)
+            let skipAX = cached == nil && !discoverLayout && bounds?.excludes(location) == true
             let (found, hit): (TitlebarLayout?, TrafficLight?)
-            if skipAX { (found, hit) = (nil, nil) }
-            else if discoverLayout, let bounds { (found, hit) = TitlebarLayout.discover(in: bounds, at: location) }
-            else { (found, hit) = TitlebarLayout.resolve(at: location, eventID: id, cached: cached) }
+            if !skipAX, let bounds, let app = bounds.externalApplication {
+                if discoverLayout {
+                    (found, hit) = TitlebarLayout.discover(in: bounds, app: app, at: location)
+                } else {
+                    let previous = cached?.pid == bounds.pid ? cached : nil
+                    (found, hit) = TitlebarLayout.resolve(at: location, app: app, eventID: id, cached: previous)
+                }
+            } else {
+                (found, hit) = (nil, nil)
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.reading = false
