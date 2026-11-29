@@ -219,6 +219,7 @@ final class HighlightOverlayController {
         var confirmedMembership = false
         var awaitingBounds = true
         var checkBoundsAt: TimeInterval = 0
+        var checkMembershipAt: TimeInterval = 0
     }
 
     var reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -351,11 +352,6 @@ final class HighlightOverlayController {
         if window.windowNumber > 0, let overlaySpace {
             let windowID = CGWindowID(window.windowNumber)
             overlaySpace.add(windowID: windowID)
-            // WindowServer commits the private Space assignment asynchronously.
-            DispatchQueue.main.async { [weak self, weak window] in
-                guard let self, let window, self.surfaces[window] != nil else { return }
-                self.surfaces[window]?.confirmedMembership = overlaySpace.contains(windowID: windowID)
-            }
         }
         _ = updateSurfaceVisibility(fastCheck: true)
     }
@@ -371,10 +367,8 @@ final class HighlightOverlayController {
             if !fastCheck && surface.confirmedMembership && now < surface.checkBoundsAt { continue }
             guard window.windowNumber > 0, let layer = window.contentView?.layer,
                   let primary = NSScreen.screens.first else { continue }
-            let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(window.windowNumber))
-                as? [[String: Any]]
-            let bounds = info?.first?[kCGWindowBounds as String] as? [String: Any]
-            let presented = bounds.flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) }
+            let id = CGWindowID(window.windowNumber)
+            let presented = Self.presentedBounds(of: id)
             // A newly ordered panel may have no WindowServer bounds until its first
             // commit. Reveal on its first correct bounds without a Space-swipe cooldown.
             if surface.awaitingBounds && presented == nil {
@@ -394,6 +388,11 @@ final class HighlightOverlayController {
             if !atRest {
                 surface.resumeAt = now + 0.12
                 if presented != nil { surface.confirmedMembership = false }
+            } else if !surface.confirmedMembership, let overlaySpace, now >= surface.checkMembershipAt {
+                // Assignment is asynchronous and a swipe can invalidate an
+                // earlier confirmation. Retry once the panel is back on its rail.
+                surface.confirmedMembership = overlaySpace.contains(windowID: id)
+                surface.checkMembershipAt = now + 1
             }
             let hidden = now < surface.resumeAt
             if !hidden { surface.resumeAt = 0 }
@@ -415,6 +414,15 @@ final class HighlightOverlayController {
             isMoving = isMoving || hidden
         }
         return isMoving
+    }
+
+    private static func presentedBounds(of id: CGWindowID) -> CGRect? {
+        // The compositor gives us this panel's ID. Read just its descriptor.
+        guard let ids = CFArrayCreateMutable(nil, 1, nil) else { return nil }
+        CFArrayAppendValue(ids, UnsafeRawPointer(bitPattern: UInt(id)))
+        guard let rows = CGWindowListCreateDescriptionFromArray(ids) as? [[String: Any]],
+              let rect = rows.first?[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: rect)
     }
 
     func sinkIntoDock() {

@@ -16,6 +16,23 @@ private struct TitlebarLayout {
         TrafficLight.allCases.first { frames[$0]?.contains(point) == true }
     }
 
+    static func discover(in hint: TrafficLightWindowHint, at point: CGPoint) -> (Self?, TrafficLight?) {
+        // Read the window's published controls without hit-testing its web or
+        // document content. Nonstandard controls still get the normal hit check.
+        let app = AXUIElementCreateApplication(hint.pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        var value: CFTypeRef?
+        if AccessibilityWindowID.isAvailable,
+           AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+           let windows = value as? [AXUIElement],
+           let window = windows.first(where: { AccessibilityWindowID.of($0) == hint.id }),
+           let layout = read(window, eventID: hint.id) {
+            guard layout.candidate(at: point) != nil else { return (layout, nil) }
+            return resolve(at: point, eventID: hint.id, cached: layout)
+        }
+        return resolve(at: point, eventID: hint.id, cached: nil)
+    }
+
     static func resolve(at point: CGPoint, eventID: CGWindowID, cached: Self?) -> (Self?, TrafficLight?) {
         // The overlay is click-through. Query the underlying app directly when
         // the mouse event explicitly identifies the same target window.
@@ -98,6 +115,41 @@ private struct TitlebarLayout {
     }
 }
 
+struct TrafficLightWindowHint {
+    let id: CGWindowID
+    let pid: pid_t
+    let level: Int
+    let bounds: CGRect
+    let expiresAt: TimeInterval
+
+    func isCurrent(for id: CGWindowID, at now: TimeInterval) -> Bool {
+        self.id == id && now < expiresAt
+    }
+
+    static func nearControls(_ point: CGPoint, in bounds: CGRect) -> Bool {
+        CGRect(x: bounds.minX, y: bounds.minY, width: min(150, bounds.width),
+               height: min(64, bounds.height)).contains(point)
+    }
+
+    func excludes(_ point: CGPoint) -> Bool {
+        // A point outside the reported window may indicate a move, a sheet
+        // or a mismatched event window. Let AX resolve those cases.
+        bounds.contains(point) && !Self.nearControls(point, in: bounds)
+    }
+
+    var mayHaveTitlebar: Bool { level >= 0 && level < Int(CGWindowLevelForKey(.dockWindow)) }
+
+    static func read(for id: CGWindowID) -> Self? {
+        guard id != 0, let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              let row = info.first, (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value == id,
+              let pid = (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+              pid != ProcessInfo.processInfo.processIdentifier, let level = row[kCGWindowLayer as String] as? Int,
+              let rect = row[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: rect), !bounds.isEmpty else { return nil }
+        return Self(id: id, pid: pid, level: level, bounds: bounds, expiresAt: ProcessInfo.processInfo.systemUptime + 1)
+    }
+}
+
 enum TrafficLightHitState {
     case untested
     case confirmed(TrafficLight)
@@ -117,6 +169,7 @@ enum TrafficLightHitState {
 }
 
 final class TrafficLightHover {
+    var onPointerMove: ((CGPoint) -> Void)?
     private static let verificationLifetime: TimeInterval = 0.6
     private let worker = DispatchQueue(label: "FocusGlow.titlebar", qos: .userInitiated)
     private let glow = TrafficLightGlow()
@@ -132,6 +185,8 @@ final class TrafficLightHover {
     private var point = CGPoint.zero
     private var eventID: CGWindowID = 0
     private var layout: TitlebarLayout?
+    private var windowHint: TrafficLightWindowHint?
+    private var scheduledLayoutDiscovery = false
     private var hitState = TrafficLightHitState.untested
     private var verifiedGroupUntil: TimeInterval = 0
     private var retryAfter: TimeInterval = 0
@@ -256,7 +311,7 @@ final class TrafficLightHover {
         invalidate()
         guard enabled, let cursor = CGEvent(source: nil) else { return }
         point = cursor.location
-        eventID = 0
+        eventID = windowAt(NSEvent.mouseLocation)
         pressed = NSEvent.pressedMouseButtons != 0
         evaluate()
     }
@@ -265,6 +320,8 @@ final class TrafficLightHover {
         stopTrackingGroup()
         revision += 1
         layout = nil
+        windowHint = nil
+        scheduledLayoutDiscovery = false
         retryAfter = 0
         verifiedGroupUntil = 0
         hitState = .untested
@@ -292,6 +349,7 @@ final class TrafficLightHover {
     }
 
     private func updatePoint(_ location: CGPoint, window next: CGWindowID) {
+        onPointerMove?(location)
         let changed = next != 0 && Int(next) != glow.windowNumber && next != eventID && next != layout?.id
         if changed || (next == 0 && layout?.bounds.contains(location) == false) { invalidate() }
         if Int(next) != glow.windowNumber { eventID = next }
@@ -302,7 +360,7 @@ final class TrafficLightHover {
         }
     }
 
-    private func evaluate() {
+    private func evaluate(discoverLayout: Bool = false) {
         guard enabled, !pressed else { return }
         let candidate = layout?.candidate(at: point)
         if candidate == nil {
@@ -315,7 +373,7 @@ final class TrafficLightHover {
         if let layout {
             if candidate == nil {
                 // An auto-hiding fullscreen toolbar can appear without a resize.
-                let inTitlebar = point.y >= layout.bounds.minY && point.y < layout.bounds.minY + 64 && point.x < layout.bounds.minX + 150
+                let inTitlebar = TrafficLightWindowHint.nearControls(point, in: layout.bounds)
                 let knownGap = now < verifiedGroupUntil + 0.4 && layout.buttonArea.contains(point)
                 guard !knownGap, inTitlebar, now >= retryAfter else { return }
                 self.layout = nil
@@ -335,13 +393,39 @@ final class TrafficLightHover {
         } else if now < retryAfter { return }
 
         let location = point, id = eventID, epoch = revision, cached = layout
+        let hint = windowHint.flatMap { $0.isCurrent(for: id, at: now) ? $0 : nil }
+        if !discoverLayout, cached == nil, let hint, hint.excludes(location) {
+            // A custom titlebar can place its AX controls outside the usual
+            // corner. Discover that layout once if the pointer stays in this
+            // window. Passing through several content windows costs no AX hits.
+            if hint.mayHaveTitlebar && !scheduledLayoutDiscovery {
+                scheduledLayoutDiscovery = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    guard let self, self.revision == epoch, self.layout == nil else { return }
+                    self.evaluate(discoverLayout: true)
+                }
+            }
+            return
+        }
         reading = true
         worker.async { [weak self] in
-            let (found, hit) = TitlebarLayout.resolve(at: location, eventID: id, cached: cached)
+            let bounds = cached == nil ? (hint ?? TrafficLightWindowHint.read(for: id)) : nil
+            let skipAX = !discoverLayout && bounds?.excludes(location) == true
+            let (found, hit): (TitlebarLayout?, TrafficLight?)
+            if skipAX { (found, hit) = (nil, nil) }
+            else if discoverLayout, let bounds { (found, hit) = TitlebarLayout.discover(in: bounds, at: location) }
+            else { (found, hit) = TitlebarLayout.resolve(at: location, eventID: id, cached: cached) }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.reading = false
                 guard self.enabled, self.revision == epoch else { self.evaluate(); return }
+                self.windowHint = bounds
+                if skipAX {
+                    // The pointer may have entered the button group while its
+                    // window bounds were being read. Check the latest point now.
+                    self.evaluate()
+                    return
+                }
                 self.layout = found
                 let now = ProcessInfo.processInfo.systemUptime
                 self.retryAfter = now + 0.4

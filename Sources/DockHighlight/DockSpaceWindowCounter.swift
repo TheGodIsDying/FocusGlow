@@ -20,17 +20,20 @@ final class DockSpaceWindowCounter {
     private static let windowAttributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXMinimizedAttribute, kAXModalAttribute] as CFArray
     private let tags = WindowServerDocumentTags()
     private var processes: [pid_t: ProcessWindows] = [:]
+    private var orderedDocuments = Set<CGWindowID>()
     private var lastOffSpaceIDs = Set<CGWindowID>()
     private var offSpaceDocuments: [pid_t: Set<CGWindowID>] = [:]
     private var unclassifiedByPID: [pid_t: Set<CGWindowID>]? = [:]
     private var retryInventoryAfter = TimeInterval.infinity
 
-    /// Windows first seen on an inactive Space can lack an AX reference for a
-    /// destruction notification. This check only reads ordered window numbers.
+    /// Closing a retained NSWindow need not destroy its AX element. Detect
+    /// disappearances with one WindowServer read, including on inactive Spaces.
     func ownersOfMissingWindows() -> Set<pid_t> {
-        guard !unobservedDocumentIDs.isEmpty,
+        guard !windowOwners.isEmpty,
               let numbers = NSWindow.windowNumbers(options: [.allApplications, .allSpaces]) else { return [] }
-        let missing = unobservedDocumentIDs.subtracting(numbers.lazy.map(\.uint32Value))
+        let present = Set(numbers.lazy.map(\.uint32Value)).intersection(windowOwners.keys)
+        let missing = orderedDocuments.subtracting(present)
+        orderedDocuments = present
         return Set(missing.compactMap { windowOwners[$0] })
     }
 
@@ -146,6 +149,10 @@ final class DockSpaceWindowCounter {
             unobserved.formUnion(process.withoutObserver)
         }
         windowOwners = owners
+        // A targeted inventory must not consume another app's pending close.
+        // Minimized or hidden windows can stay unordered across many probes.
+        orderedDocuments.formIntersection(owners.keys)
+        if let ordered { orderedDocuments.formUnion(ordered.intersection(owners.keys)) }
         unobservedDocumentIDs = unobserved
         return results
     }

@@ -30,11 +30,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var screenFrame: CGRect?
     private var lastMouseLocation: CGPoint?
     private var pressMonitor: Any?
+    private var monitorsMouseMoves = false
     private var dragMonitor: Any?
     private var retryPressMonitorAfter: TimeInterval = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         appState.hasPermission = appState.vistaPointerTest ? PermissionChecker.isTrusted : PermissionChecker.promptIfNeeded()
+        trafficLightHover.onPointerMove = { [weak self] in self?.dockPointerMoved(quartz: $0) }
         activeAppObserver.onAppChanged = { [weak self] app in self?.handleAppChanged(app) }
         activeAppObserver.start()
 
@@ -177,14 +179,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             location = NSEvent.mouseLocation
         }
+        if pointerRegion(at: location) != .away { requestRefresh() }
         guard DockAccessibility.pointerPressed(at: location) else { return }
         // Subscribe to movement only for a press that actually hit a marked tile.
-        dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] event in
+        dragMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDragged) { [weak self] _ in
             guard let self else { return }
-            if event.type == .leftMouseUp {
-                self.finishDockPress()
-                return
-            }
             let point = NSEvent.mouseLocation
             let began = DockAccessibility.pointerDragged(to: point)
             if let placement = DockAccessibility.draggedPlacement {
@@ -210,12 +209,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if DockAccessibility.pointerReleased() { requestRefresh() }
     }
 
+    private func pointerRegion(at point: CGPoint) -> DockPointerRegion {
+        if dockFrame?.insetBy(dx: -48, dy: -48).contains(point) == true { return .dock }
+        if let screen = DockAccessibility.edgeScreen(near: point) { return .edge(screen) }
+        return .away
+    }
+
+    private func observePointer(at point: CGPoint, now: TimeInterval) -> Bool {
+        guard point != lastMouseLocation else { return false }
+        lastMouseLocation = point
+        return schedule.pointerMoved(to: pointerRegion(at: point), magnifies: DockAccessibility.magnifiesOnHover, at: now)
+    }
+
+    private func dockPointerMoved(quartz point: CGPoint) {
+        guard let top = DockAccessibility.primaryScreenTop else { return }
+        if observePointer(at: CGPoint(x: point.x, y: top - point.y), now: ProcessInfo.processInfo.systemUptime) {
+            requestRefresh()
+        }
+    }
+
+    private func updatePressMonitor(at now: TimeInterval) {
+        // Reuse hover's pointer tap when available. With hover off, the Dock
+        // still needs to wake as soon as the pointer reaches its display edge.
+        let needsMoves = !appState.trafficLightHoverEnabled
+        if monitorsMouseMoves != needsMoves {
+            if let pressMonitor { NSEvent.removeMonitor(pressMonitor) }
+            pressMonitor = nil
+            monitorsMouseMoves = needsMoves
+            retryPressMonitorAfter = 0
+        }
+        guard pressMonitor == nil, now >= retryPressMonitorAfter else { return }
+        var mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp]
+        if needsMoves { mask.insert(.mouseMoved) }
+        pressMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
+            guard let self else { return }
+            switch event.type {
+            case .mouseMoved:
+                if let point = event.cgEvent?.location { self.dockPointerMoved(quartz: point) }
+            case .leftMouseDown:
+                self.beginDockPress(event)
+            case .leftMouseUp:
+                if self.dragMonitor != nil { self.finishDockPress() }
+                // Dropping an item from Finder may change membership without
+                // any workspace notification.
+                if self.pointerRegion(at: NSEvent.mouseLocation) != .away {
+                    DockAccessibility.invalidateRunningItems()
+                    self.requestRefresh()
+                }
+            default: break
+            }
+        }
+        retryPressMonitorAfter = now + 5
+    }
+
     private func handleAppChanged(_ app: NSRunningApplication) {
         trafficLightHover.refresh()
         let identifier = app.bundleIdentifier
         guard identifier != Bundle.main.bundleIdentifier, identifier != "com.apple.dock" else { return }
         let pid = app.processIdentifier
-        if frontmostPID != pid { DockAccessibility.invalidateRunningItems() }
+        if frontmostPID != pid {
+            DockAccessibility.invalidateRunningItems()
+            DockAccessibility.windowListChanged(for: pid)
+        }
         frontmostApp = app
         frontmostPID = pid
         appState.currentAppName = app.localizedName
@@ -239,12 +294,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshTimer = nil
         guard appState.isEnabled, screenAwake, sessionActive else {
             trafficLightHover.setEnabled(false)
+            if let pressMonitor { NSEvent.removeMonitor(pressMonitor) }
+            pressMonitor = nil
+            retryPressMonitorAfter = 0
             stopDragMonitor()
             DockAccessibility.resetPointerTracking()
             overlayController.hide()
             displayedIcons.removeAll()
             dockFrame = nil
             screenFrame = nil
+            lastMouseLocation = nil
+            schedule = DockRefreshSchedule()
             return
         }
         if !appState.hasPermission {
@@ -257,12 +317,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         trafficLightHover.setEnabled(appState.trafficLightHoverEnabled)
         let now = ProcessInfo.processInfo.systemUptime
-        if pressMonitor == nil && now >= retryPressMonitorAfter {
-            pressMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-                self?.beginDockPress(event)
-            }
-            retryPressMonitorAfter = now + 5
-        }
+        if force { schedule.noteActivity(at: now) }
+        updatePressMonitor(at: now)
         if dragMonitor != nil && NSEvent.pressedMouseButtons & 1 == 0 {
             stopDragMonitor()
             if DockAccessibility.pointerReleased() {
@@ -275,12 +331,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let mouse = NSEvent.mouseLocation
         let nearDock = dockFrame?.insetBy(dx: -48, dy: -48).contains(mouse) == true
-        let watchDisplayEdge = DockAccessibility.probeOtherDisplay(near: mouse, at: now)
-        if nearDock && mouse != lastMouseLocation { schedule.trackMotion(at: now, for: 0.22) }
-        lastMouseLocation = mouse
+        let watchDisplayEdge = DockAccessibility.probeOtherDisplay(edgeScreen: DockAccessibility.edgeScreen(near: mouse), at: now)
+        _ = observePointer(at: mouse, now: now)
 
         let followingMotion = schedule.isTrackingMotion(at: now, reflowing: DockAccessibility.isFollowingLayout(at: now))
-        let needsSnapshot = schedule.needsSnapshot(at: now, forced: force, followingMotion: followingMotion) {
+        let needsSnapshot = schedule.needsSnapshot(at: now, forced: force, followingMotion: followingMotion,
+                                                  probingDisplay: watchDisplayEdge) {
             DockAccessibility.layoutMayHaveChanged(frontmostPID: frontmostPID)
         }
         if !needsSnapshot {
@@ -299,7 +355,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             dockFrame = nil
             screenFrame = nil
             if followingMotion || watchDisplayEdge { scheduleMotionRefresh(startedAt: now) }
-            else { scheduleRefresh(after: 0.12) }
+            else { scheduleIdleRefresh(nearDock: nearDock, watchDisplayEdge: false) }
             return
         }
 
@@ -337,8 +393,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func scheduleIdleRefresh(nearDock: Bool, watchDisplayEdge: Bool) {
-        if watchDisplayEdge { scheduleRefresh(after: 1.0 / 60) }
-        else { scheduleRefresh(after: nearDock || overlayController.requiresFrequentVisibilityChecks ? 0.045 : 0.08) }
+        scheduleRefresh(after: schedule.probeDelay(at: ProcessInfo.processInfo.systemUptime, nearDock: nearDock,
+                                                   probingDisplay: watchDisplayEdge,
+                                                   checkingSurface: overlayController.requiresFrequentVisibilityChecks))
     }
 
     private func scheduleMotionRefresh(startedAt start: TimeInterval) {

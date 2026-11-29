@@ -151,10 +151,12 @@ enum DockAccessibility {
     private static var lastDockLength: CGFloat?
     private static var followLayoutUntil: TimeInterval = 0
     private static var nextWindowQueryAt: TimeInterval = 0
-    private static var needsWindowOrderFallback = false
+    private static var windowOrderCheckInterval: TimeInterval?
     private static var nextWindowOrderCheckAt: TimeInterval = 0
     private static var rail: Rail?
     private static var screenFrames: [CGRect] = []
+    static var primaryScreenTop: CGFloat? { screenFrames.first?.maxY }
+    private(set) static var magnifiesOnHover = false
     private static var displayHandoff = DockDisplayHandoff()
     private static var pendingRail: RailChange?
     private static var restingDock: RestingDock?
@@ -176,8 +178,8 @@ enum DockAccessibility {
                   return hypot(a.midX - point.x, a.midY - point.y) < hypot(b.midX - point.x, b.midY - point.y)
               }) else { return false }
         drag.begin(item: icon, frame: icon.icon.frame, at: point)
-        let magnifies = CFPreferencesGetAppBooleanValue("magnification" as CFString, "com.apple.dock" as CFString, nil)
-        if let rail, !magnifies {
+        readMagnification()
+        if let rail, !magnifiesOnHover {
             dragGeometry = DockDragGeometryReads(origin: rail.edge.along(icon.icon.frame))
         } else {
             dragGeometry = nil
@@ -231,16 +233,27 @@ enum DockAccessibility {
         time < followLayoutUntil
     }
 
-    static func probeOtherDisplay(near point: CGPoint, at now: TimeInterval) -> Bool {
-        guard let rail, screenFrames.count > 1 else { return false }
-        let target = screenFrames.first { screen in
-            guard screen != rail.screen, screen.contains(point) else { return false }
-            switch rail.edge {
+    private static func readMagnification() {
+        magnifiesOnHover = CFPreferencesGetAppBooleanValue("magnification" as CFString, "com.apple.dock" as CFString, nil)
+    }
+
+    // Use only cached screen geometry in mouse-move callbacks, including when
+    // auto-hide or a full-screen app has retracted the Dock.
+    static func edgeScreen(near point: CGPoint) -> CGRect? {
+        screenFrames.first { screen in
+            guard screen.contains(point) else { return false }
+            switch rail?.edge {
             case .bottom: return point.y - screen.minY <= 10
             case .left: return point.x - screen.minX <= 10
             case .right: return screen.maxX - point.x <= 10
+            case nil: return min(point.y - screen.minY, point.x - screen.minX, screen.maxX - point.x) <= 10
             }
         }
+    }
+
+    static func probeOtherDisplay(edgeScreen: CGRect?, at now: TimeInterval) -> Bool {
+        guard let rail, screenFrames.count > 1 else { return false }
+        let target = edgeScreen == rail.screen ? nil : edgeScreen
         displayHandoff.observe(edgeOf: target, at: now)
         return pendingRail != nil || displayHandoff.isProbing(at: now)
     }
@@ -279,6 +292,7 @@ enum DockAccessibility {
     }
 
     static func runningDockIcons(frontmost: NSRunningApplication?, frontmostPID: pid_t? = nil) -> [RunningDockIcon] {
+        let wasVisible = isDockVisible
         isDockVisible = false
         let now = ProcessInfo.processInfo.systemUptime
         let mouseLocation = NSEvent.mouseLocation
@@ -303,6 +317,7 @@ enum DockAccessibility {
             return heldIconWhileDockIsUnavailable(on: screens)
         }
         isDockVisible = true
+        if !wasVisible { nextWindowQueryAt = 0 }
 
         // During insertion/removal the AX item frames contain the intermediate
         // positions. A change of rail length also catches pinned/recent items
@@ -320,7 +335,9 @@ enum DockAccessibility {
         // delayed running-state update may happen without a workspace notification.
         let refreshingMembership = now >= refreshItemsAt
         if refreshingMembership {
+            readMagnification()
             if let items: [AXUIElement] = attribute(of: list, key: kAXChildrenAttribute) {
+                let previousPIDs = runningPIDs
                 runningItems = applicationItems(in: items, frontmostPID: activePID, now: now)
                 runningPIDs = Set(runningItems.compactMap { $0.identity?.pid })
                 var ids = Set(runningItems.map(\.id))
@@ -332,6 +349,7 @@ enum DockAccessibility {
                     ids.insert(releasedIcon.id)
                     if case let .process(pid) = releasedIcon.id { runningPIDs.insert(pid) }
                 }
+                pendingWindowChanges.formUnion(runningPIDs.subtracting(previousPIDs))
                 windowStates = windowStates.filter { runningPIDs.contains($0.key) }
                 iconSlots = iconSlots.filter { ids.contains($0.key) }
             }
@@ -417,7 +435,7 @@ enum DockAccessibility {
 
     // AX and WindowServer can both report the same close. Collect one run-loop
     // turn of changes and keep newly arriving events while a read is in flight.
-    private static func windowListChanged(for pid: pid_t) {
+    static func windowListChanged(for pid: pid_t) {
         guard runningPIDs.contains(pid), isDockVisible else { return }
         pendingWindowChanges.insert(pid)
         queueWindowCheck()
@@ -440,11 +458,12 @@ enum DockAccessibility {
         // Give a signalled app first turn, while bounding how long a stream of
         // events can postpone the full reconciliation.
         let fullQuery = now >= nextWindowQueryAt && (requested.isEmpty || now - nextWindowQueryAt > 0.25)
-        guard fullQuery || !requested.isEmpty || (needsWindowOrderFallback && now >= nextWindowOrderCheckAt) else { return }
+        let checkOrder = windowOrderCheckInterval != nil && now >= nextWindowOrderCheckAt
+        guard fullQuery || !requested.isEmpty || checkOrder else { return }
         if fullQuery {
-            nextWindowQueryAt = now + 1
+            nextWindowQueryAt = now + 10
         }
-        if fullQuery || requested.isEmpty { nextWindowOrderCheckAt = now + 0.25 }
+        if fullQuery || requested.isEmpty { nextWindowOrderCheckAt = now + (windowOrderCheckInterval ?? 0.65) }
         windowQueryInFlight = true
         let orderSignals = orderObserver
         windowQueryQueue.async(qos: requested.isEmpty ? .utility : .userInitiated) {
@@ -462,9 +481,10 @@ enum DockAccessibility {
             windowObserver.keepProcesses(pids)
             let results = windowCounter.states(for: pids, refreshing: fullQuery ? nil : targets)
             orderSignals?.watch(windowCounter.windowOwners)
-            let needsFallback = orderSignals == nil && !windowCounter.unobservedDocumentIDs.isEmpty
+            let quickFallback = orderSignals == nil && !windowCounter.unobservedDocumentIDs.isEmpty
+            let interval: TimeInterval? = windowCounter.windowOwners.isEmpty ? nil : (quickFallback ? 0.25 : 0.65)
             DispatchQueue.main.async {
-                needsWindowOrderFallback = needsFallback
+                windowOrderCheckInterval = interval
                 var changed: [pid_t: DockWindowState] = [:]
                 for (pid, state) in results where runningPIDs.contains(pid) && state != .unknown && state != windowStates[pid] {
                     // A signal received during a background sweep gets its own

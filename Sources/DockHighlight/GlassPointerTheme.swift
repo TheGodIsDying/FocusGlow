@@ -115,33 +115,39 @@ final class GlassPointerTheme {
 
     private func owns(_ cursor: PointerImages, as kind: GlassPointerKind) -> Bool {
         let still = cursor.frameCount == 1
-        if artwork(for: kind, reduceMotion: still)?.sameArtwork(as: cursor) == true { return true }
+        // Both callers have found our named session backup. Vista revisions
+        // share the original 1× strip, but can redraw the high-DPI strips.
+        // Keep the original backup if the previous version exited mid-theme.
+        if artwork(for: kind, reduceMotion: still)?.sameArtwork(as: cursor, compareHighDPI: vistaAssets == nil) == true {
+            return true
+        }
         // An interrupted upgrade may leave the previous production theme and its session backup.
         guard !isTestBuild, vistaAssets != nil, still || cursor.frameCount == 18 else { return false }
         return GlassPointerArtwork.render(kind, reduceMotion: still)?.sameArtwork(as: cursor) == true
     }
 }
 
-private extension PointerImages {
+extension PointerImages {
     var canRegister: Bool {
         (1...24).contains(frameCount) && !strips.isEmpty
     }
 
-    func sameArtwork(as other: Self) -> Bool {
+    func sameArtwork(as other: Self, compareHighDPI: Bool = true) -> Bool {
         guard size == other.size, hotspot == other.hotspot, frameCount == other.frameCount,
-              abs(frameDuration - other.frameDuration) < 0.00001,
-              strips.count == other.strips.count
+              abs(frameDuration - other.frameDuration) < 0.00001, !strips.isEmpty,
+              strips.count == other.strips.count,
+              zip(strips, other.strips).allSatisfy({ $0.width == $1.width && $0.height == $1.height })
         else { return false }
-        return zip(strips, other.strips).allSatisfy { image, otherImage in
-            guard image.width == otherImage.width, image.height == otherImage.height,
-                  let pixels = Self.normalizedPixels(image), let otherPixels = Self.normalizedPixels(otherImage)
+        let count = compareHighDPI ? strips.count : 1
+        return zip(strips, other.strips).prefix(count).allSatisfy { image, otherImage in
+            guard let pixels = Self.normalizedPixels(image), let otherPixels = Self.normalizedPixels(otherImage)
             else { return false }
             // WindowServer can round a channel during conversion to premultiplied pixels.
             return pixels == otherPixels || zip(pixels, otherPixels).allSatisfy { abs(Int($0) - Int($1)) <= 1 }
         }
     }
 
-    static func normalizedPixels(_ image: CGImage) -> Data? {
+    private static func normalizedPixels(_ image: CGImage) -> Data? {
         guard (1...512).contains(image.width), (1...8192).contains(image.height),
               let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(data: nil, width: image.width, height: image.height,
